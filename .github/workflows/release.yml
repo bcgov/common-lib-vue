@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    branches: [vite-migration]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Version already committed on vite-migration (e.g. 3.1.1-alpha.8 or
+          3.2.0). Must exactly match package.json. Recovers only a run that
+          failed before npm publish; the tag goes on the current vite-migration
+          head.
+        required: true
+        type: string
+
+permissions: {}
+
+# GitHub keeps only one pending run per group, covering both the push route and the
+# workflow_dispatch recovery route. Do not merge another release, or dispatch one,
+# while one waits.
+concurrency:
+  group: npm-release-vite-migration
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CI: "true"
+  HUSKY: "0"
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+
+jobs:
+  prepare:
+    if: github.repository == 'bcgov/common-lib-vue'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+      version: ${{ steps.version.outputs.version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      tar-sha256: ${{ steps.pack.outputs.tar-sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - name: Compare or confirm the library version to release
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          const eventName = process.env.EVENT_NAME;
+          const root = JSON.parse(fs.readFileSync('package.json'));
+          const version = root.version;
+          let changed;
+          if (eventName === 'workflow_dispatch') {
+            if (process.env.GITHUB_REF !== 'refs/heads/vite-migration') {
+              throw new Error(`Manual dispatch must run on vite-migration, not ${process.env.GITHUB_REF}; manual dispatch aborted.`);
+            }
+            const inputVersion = process.env.INPUT_VERSION || '';
+            if (inputVersion !== version) {
+              throw new Error(`Input version ${JSON.stringify(inputVersion)} does not match committed version ${version}; manual dispatch aborted.`);
+            }
+            changed = true;
+            console.log(`Manual dispatch confirmed for already-committed version ${version}.`);
+          } else {
+            const before = process.env.BEFORE;
+            if (!/^[0-9a-f]{40}$/.test(before) || /^0+$/.test(before)) {
+              throw new Error('Missing push baseline; manual investigation required.');
+            }
+            const previous = JSON.parse(execFileSync('git', [
+              '--no-pager', 'show', `${before}:package.json`
+            ], { encoding: 'utf8' })).version;
+            changed = previous !== version;
+            if (changed) console.log(`Release requested: ${previous} -> ${version}`);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `changed=${changed}\n`);
+          if (!changed) {
+            console.log(`Package version remains ${version}; no release.`);
+            process.exit(0);
+          }
+          const num = '(0|[1-9]\\d*)';
+          const release = new RegExp(`^${num}\\.${num}\\.${num}(-([a-z][a-z0-9]*)\\.${num})?$`);
+          const parsed = release.exec(version);
+          if (!parsed || parsed[5] === 'latest') {
+            throw new Error('Releases require X.Y.Z or X.Y.Z-<id>.N (lowercase id, no leading zeroes, id is not "latest").');
+          }
+          const lock = JSON.parse(fs.readFileSync('package-lock.json'));
+          if ([lock.version, lock.packages[''].version].some(v => v !== version)) {
+            throw new Error('package.json and both package-lock.json versions must match; use npm version --no-git-tag-version.');
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+          NODE
+      - name: Select OIDC-compatible npm
+        if: steps.version.outputs.changed == 'true'
+        run: npm install --global npm@11.5.1 --ignore-scripts --registry=https://registry.npmjs.org
+      - name: Install, test, lint, build, and pack the accepted commit without publishing permissions
+        if: steps.version.outputs.changed == 'true'
+        id: pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm ci
+          npm run test:unit -- --run
+          npm run lint
+          npm run build
+          mkdir -p "$RUNNER_TEMP/release"
+          npm pack --pack-destination "$RUNNER_TEMP/release"
+          test "$(git --no-pager rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git --no-pager status --porcelain)"
+          mv "$RUNNER_TEMP/release/common-lib-vue-$VERSION.tgz" "$RUNNER_TEMP/release/package.tgz"
+          echo "tar-sha256=$(sha256sum "$RUNNER_TEMP/release/package.tgz" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.version.outputs.changed == 'true'
+        id: upload
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAR_SHA256: ${{ needs.prepare.outputs.tar-sha256 }}
+    steps:
+      # No checkout, dependency install, lifecycle scripts, build, or cache here.
+      # No registry-url: setup-node would write a placeholder _authToken to the npm
+      # user config, and npm would send it instead of reporting missing credentials
+      # if trusted publishing were misconfigured. The registry comes from
+      # NPM_CONFIG_REGISTRY and the --registry flags.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Select OIDC-compatible npm without lifecycle scripts
+        run: npm install --global npm@11.5.1 --ignore-scripts --registry=https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      - name: Verify handoff and fail closed on any existing release state
+        id: verify
+        working-directory: ${{ runner.temp }}/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s  package.tgz\n' "$TAR_SHA256" | sha256sum --check --strict
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          async function check() {
+            const version = process.env.VERSION;
+            const num = '(0|[1-9]\\d*)';
+            const parsed = new RegExp(`^${num}\\.${num}\\.${num}(-([a-z][a-z0-9]*)\\.${num})?$`).exec(version);
+            assert.ok(parsed && parsed[5] !== 'latest', `Invalid release version ${version}.`);
+            const prerelease = parsed[4] !== undefined;
+            const distTag = prerelease ? parsed[5] : 'latest';
+            const pkg = JSON.parse(execFileSync('tar', ['-xOf', 'package.tgz', 'package/package.json'], { encoding: 'utf8' }));
+            assert.equal(pkg.name, 'common-lib-vue');
+            assert.equal(pkg.version, version);
+            assert.notEqual(pkg.private, true);
+            assert.equal(pkg.repository.url, 'https://github.com/bcgov/common-lib-vue.git');
+            assert.equal(pkg.publishConfig, undefined, 'Unexpected publishConfig requires review.');
+            for (const path of [`git/ref/tags/v${version}`, `releases/tags/v${version}`]) {
+              const response = await fetch(`${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}/${path}`, {
+                headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json' }
+              });
+              assert.equal(response.status, 404, `Existing or unreadable ${path}; manual recovery required.`);
+            }
+            const response = await fetch('https://registry.npmjs.org/common-lib-vue');
+            assert.equal(response.status, 200, 'Registry unavailable or package not bootstrapped; stop.');
+            const metadata = await response.json();
+            assert.ok(metadata.versions && typeof metadata.versions === 'object', 'Invalid registry metadata.');
+            assert.ok(!Object.hasOwn(metadata.versions, version), 'Version already published; manual recovery required.');
+            if (!prerelease) {
+              const stable = new RegExp(`^${num}\\.${num}\\.${num}$`);
+              const newer = (a, b) => {
+                const left = a.split('.').map(BigInt), right = b.split('.').map(BigInt);
+                const i = left.findIndex((n, i) => n !== right[i]);
+                return i >= 0 && left[i] > right[i];
+              };
+              for (const existing of Object.keys(metadata.versions).filter(v => stable.test(v))) {
+                assert.ok(newer(version, existing), `Refusing to replace latest with older version ${version}.`);
+              }
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist-tag=${distTag}\nprerelease=${prerelease}\n`);
+            console.log(`Verified ${pkg.name}@${version} for dist-tag ${distTag}; no existing version, tag, or release.`);
+          }
+          check().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
+      - name: Publish the tested tarball using npm trusted publishing
+        working-directory: ${{ runner.temp }}/release
+        env:
+          DIST_TAG: ${{ steps.verify.outputs.dist-tag }}
+        run: npm publish ./package.tgz --access public --tag "$DIST_TAG" --provenance --ignore-scripts --registry=https://registry.npmjs.org
+      - name: Create a new tag at the tested commit, then its GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ steps.verify.outputs.prerelease }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/v$VERSION" -f "sha=$GITHUB_SHA"
+          flags=(--latest=false)
+          if [ "$PRERELEASE" = 'true' ]; then flags+=(--prerelease); fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "common-lib-vue@$VERSION" --generate-notes "${flags[@]}"
