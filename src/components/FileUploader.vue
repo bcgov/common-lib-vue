@@ -146,7 +146,6 @@ PDFJS.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
 const MIN_IMAGE_SIZE_BYTES = 20000;
 const MAX_IMAGE_SIZE_BYTES = 1048576;
-const MAX_IMAGE_COUNT = 20;
 const IMAGE_REDUCTION_SCALE_FACTOR = 0.8;
 const IMAGE_CONTENT_TYPE = "image/jpeg";
 const JPEG_COMPRESSION = 0.5;
@@ -180,6 +179,11 @@ export default {
     allowMultipleFiles: {
       type: Boolean,
       default: true,
+    },
+    //most images (each PDF page counts as one) the uploader accepts
+    maxImageCount: {
+      type: Number,
+      default: 20,
     },
     documentType: {
       type: String,
@@ -281,7 +285,7 @@ export default {
         case "application/pdf":
           try {
             const images = await this.processPDFFile(file);
-            if (this.modelValue.length + images.length > MAX_IMAGE_COUNT) {
+            if (this.modelValue.length + images.length > this.maxImageCount) {
               throw "Could not add the selected PDF document. By adding this document you would exceed the maximum number of pages allowed.";
             }
             await this.addFileImages(file.name, images);
@@ -294,7 +298,7 @@ export default {
           try {
             const image = await this.processImageFile(file);
 
-            if (this.modelValue.length + 1 > MAX_IMAGE_COUNT) {
+            if (this.modelValue.length + 1 > this.maxImageCount) {
               throw "Could not add the selected image. By adding this image you would exceed the maximum number of images allowed.";
             }
             await this.addFileImages(file.name, [image]);
@@ -318,7 +322,7 @@ export default {
           const loadingTask = PDFJS.getDocument(docInitParams);
           loadingTask.promise.then(
             async (pdfDoc) => {
-              if (pdfDoc.numPages > MAX_IMAGE_COUNT) {
+              if (pdfDoc.numPages > this.maxImageCount) {
                 reject("This PDF has too many pages to process.");
                 return;
               }
