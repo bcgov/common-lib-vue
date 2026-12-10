@@ -2,49 +2,35 @@ name: "Storybook: Build and Deploy"
 on:
   push:
     branches: [main]
-    paths: ["src/**", ".storybook/**"] # Trigger the action only when files change in the folders defined here
+    paths: ["stories/**", "src/components/**"] # Trigger the action only when files change in the folders defined here
   workflow_dispatch:
-
-permissions: {}
-
-# One Pages deployment at a time; a newer run waits rather than cancelling one in progress.
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      CI: "true"
-      HUSKY: "0"
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "22"
-      - name: Install and build Storybook
-        run: |
-          npm ci
-          npm run build-storybook
-      # Pages is served from this artifact, not from a folder committed to main.
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: storybook-static
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-24.04
+  build-and-deploy:
+    runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     permissions:
+      contents: read
       pages: write
       id-token: write
+    strategy:
+      matrix:
+        node-version: [22.x]
     steps:
-      - id: deployment
+      - name: Checkout 🛎️
+        uses: actions/checkout@v2.3.1
+        with:
+          persist-credentials: false
+      - name: Install and Build 🔧
+        run: | # Install npm packages and build the Storybook files
+          npm ci
+          npm run build-storybook
+      # Pages is served from this artifact, not from a folder committed to main
+      - name: Upload
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: storybook-static
+      - name: Deploy 🚀
+        id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
